@@ -252,34 +252,79 @@ def _lab(v):
     return None if v is None or v.upper() == "NA" else v
 
 
+# The two labs send the same results under different column names. Each
+# layout maps blood_smear's columns to the lab file's; the layout is told
+# apart by its density column (see lab_layout()).
+#   BF: UCSF's formatted export -- `_final` columns are the adjudicated
+#       result, BSdich the dichotomous one.
+#   UG: the Uganda lab's export -- unsuffixed columns are the final result
+#       (the _r1/_r2/_r3 reads and resolution_method stay in `raw`); no
+#       BSdich, so positivity comes from density. readingcomments is a
+#       numeric code where 0 means no comment.
+LAB_COLUMNS = {
+    "BF": {
+        "mrc": "mrc",
+        "parasitedensity": "parasitedensity_final",
+        "gametocytes": "gametocytes_dich_final",
+        "slidequality": "slidequality_final",
+        "readingcomments": "readingcomments_final",
+        "mic_positive": "BSdich",
+    },
+    "UG": {
+        "mrc": "site",
+        "parasitedensity": "parasitedensity",
+        "gametocytes": "gametocytes",
+        "slidequality": "slidequality",
+        "readingcomments": "readingcomments",
+        "mic_positive": None,
+    },
+}
+# Comment values that mean "no comment".
+LAB_NO_COMMENT = {"BF": set(), "UG": {"0"}}
+
+
+def lab_layout(columns):
+    """Which LAB_COLUMNS layout a lab file's header follows, or None."""
+    columns = set(columns)
+    for layout, cols in LAB_COLUMNS.items():
+        if cols["parasitedensity"] in columns and cols["mrc"] in columns:
+            return layout
+    return None
+
+
 def lab_row_id(row):
     """Stable id for one lab row, for duplicate reporting. Lab rows carry no
     uniqueid, and the file name changes with every delivery, so this uses
     what identifies the reading itself -- re-sending the same conflict in a
     later file is then recognised as already reported."""
+    density_col = LAB_COLUMNS[lab_layout(row) or "BF"]["parasitedensity"]
     return (f"lab:{_clean(row.get('barcode')) or '?'}:"
-            f"{_lab(row.get('parasitedensity_final')) or 'NA'}")
+            f"{_lab(row.get(density_col)) or 'NA'}")
 
 
 def build_blood_smear(row, country):
-    """One row of the lab's formatted smear file (AVERT_<CC>_smear_formatted_
-    <date>.csv), as agreed with the UCSF team: `_final` columns are the
-    adjudicated result, BSdich the dichotomous one."""
-    density = to_num(_lab(row.get("parasitedensity_final")))
-    positive = to_int(_lab(row.get("BSdich")))
+    """One row of a lab's formatted smear file (AVERT_<CC>_smear_formatted_
+    <date>.csv), read through its LAB_COLUMNS layout."""
+    layout = lab_layout(row) or "BF"
+    cols = LAB_COLUMNS[layout]
+    density = to_num(_lab(row.get(cols["parasitedensity"])))
+    positive = to_int(_lab(row.get(cols["mic_positive"]))) if cols["mic_positive"] else None
     if positive not in (0, 1):
         positive = None if density is None else (1 if density > 0 else 0)
+    comment = _lab(row.get(cols["readingcomments"]))
+    if comment in LAB_NO_COMMENT[layout]:
+        comment = None
     raw = {k: v for k, v in row.items() if k}
     raw["lab_row_id"] = lab_row_id(row)
     return {
         "barcode": _clean(row.get("barcode")),
         "country": country,
-        "mrc": pad_mrc(_lab(row.get("mrc"))),
+        "mrc": pad_mrc(_lab(row.get(cols["mrc"]))),
         "collectiondate": to_date(_lab(row.get("collectiondate"))),
         "parasitedensity": density,
-        "slidequality": to_int(_lab(row.get("slidequality_final"))),
-        "gametocytes": to_int(_lab(row.get("gametocytes_dich_final"))),
-        "readingcomments": _lab(row.get("readingcomments_final")),
+        "slidequality": to_int(_lab(row.get(cols["slidequality"]))),
+        "gametocytes": to_int(_lab(row.get(cols["gametocytes"]))),
+        "readingcomments": comment,
         "mic_positive": positive,
         "raw": raw,
     }
@@ -734,6 +779,10 @@ def collapse_identical(rows):
 def prepare_lab_smears(path, country, enrollee_barcodes=None):
     """Build blood_smear rows from one lab file. Returns (rows, summary)."""
     source = list(read_rows(path))
+    if source and lab_layout(source[0]) is None:
+        raise ValueError(
+            f"{path.name}: unrecognised lab file layout (columns: "
+            f"{', '.join(k for k in source[0] if k)}); add it to LAB_COLUMNS")
     rows, n_identical = collapse_identical(source)
     built = [build_blood_smear(r, country) for r in rows]
     counts = {}
