@@ -978,6 +978,27 @@ def report_smear_completeness(client, countries):
     return warnings
 
 
+STATEMENT_TIMEOUT = "57014"  # Postgres: canceling statement due to statement timeout
+
+
+def refresh_quality_issues(client, attempts=2):
+    """Run the database's data-quality refresh. Returns (n_firing, None), or
+    (None, warning) if it timed out every time. It is slowest right after an
+    upload and can pass the API's statement timeout; a second try usually
+    finishes, and a refresh that still doesn't must not fail a run whose data
+    has all been loaded. Any other error is raised."""
+    for attempt in range(1, attempts + 1):
+        try:
+            return client.rpc("refresh_quality_issues").execute().data, None
+        except Exception as exc:  # noqa: BLE001 -- postgrest APIError
+            if getattr(exc, "code", None) != STATEMENT_TIMEOUT:
+                raise
+            if attempt < attempts:
+                print(f"  data-quality refresh timed out (attempt {attempt}); retrying")
+    return None, (f"data-quality refresh timed out {attempts} times; the data is "
+                  f"uploaded but Data Quality issues were not refreshed this run")
+
+
 def main():
     ap = argparse.ArgumentParser(description="Upsert AVERT CSVs into Supabase.")
     ap.add_argument("--country", choices=list(COUNTRY_FOLDERS), help="load one country only")
@@ -1026,8 +1047,12 @@ def main():
 
     if not args.no_quality:
         print("Refreshing data-quality issues...")
-        res = client.rpc("refresh_quality_issues").execute()
-        print(f"  currently firing issues: {res.data}")
+        n_firing, w = refresh_quality_issues(client)
+        if w:
+            print(f"  ! {w}")
+            warnings.append(w)
+        else:
+            print(f"  currently firing issues: {n_firing}")
 
         # Only safe to resolve stale duplicate-barcode issues when every
         # country was just loaded -- a --country-scoped run's issue list
